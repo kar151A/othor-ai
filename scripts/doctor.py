@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import io
 import os
+import pathlib
 import platform
 import re
 import shutil
@@ -21,6 +22,7 @@ import subprocess
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 
 OS = sys.platform  # "darwin", "linux" or "win32"; a name the tests can swap
 
@@ -33,6 +35,74 @@ PORTS = (
     ("OTHOR_SALES_DW_PORT", 5443, "the sample PostgreSQL"),
     ("OTHOR_ERP_DB_PORT", 3307, "the sample MySQL"),
 )
+
+
+def _read_env_port(var: str, env_override: dict[str, str]) -> str | None:
+    """Read a port value from process env, then .env, then return None for default."""
+    # Process environment takes absolute priority
+    raw = os.environ.get(var, "").strip()
+    if raw:
+        return raw
+    # Fall back to .env-sourced value
+    raw = env_override.get(var, "").strip()
+    if raw:
+        return raw
+    return None
+
+
+def _parse_dotenv(path: pathlib.Path) -> dict[str, str]:
+    """Parse a simple .env file using only the Python standard library.
+
+    Handles:
+      * Blank lines
+      * Comment lines (starting with ``#``)
+      * Whitespace around ``=``
+      * Single-quoted and double-quoted values
+      * Unquoted values
+    Does NOT handle escaped quotes, multiline values, or shell expansion.
+    """
+
+    result: dict[str, str] = {}
+    p = Path(path)
+    if not p.is_file():
+        return result
+    for line in p.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        # Skip blank lines and comments
+        if not stripped or stripped.startswith("#"):
+            continue
+        # Split on the first ``=`` only
+        if "=" not in stripped:
+            continue
+        key, _, value = stripped.partition("=")
+        key = key.strip()
+        value = value.strip()
+        # Remove inline comment: anything after an unquoted `` # ``
+        # If the value is quoted, keep everything inside the quotes
+        if value and (value[0] == chr(34) or value[0] == chr(39)):
+            q = value[0]
+            # Find the matching closing quote
+            end = value.find(q, 1)
+            if end >= 0:
+                inner = value[1:end]
+                remaining = value[end + 1 :].strip()
+                # After the closing quote, strip `` # comment `` if present
+                if remaining.startswith(" #") and " #" in inner:
+                    # Find unquoted ``#`` within inner
+                    inner = inner[: inner.rfind(" #")]
+                value = inner
+            # If no closing quote found, keep the whole thing as-is (malformed .env)
+        else:
+            # Unquoted value: strip trailing `` # comment ``
+            idx = value.find(" #")
+            if idx >= 0:
+                value = value[:idx]
+            value = value.rstrip("#")
+        value = value.strip()
+        # Only store if the key hasn't been stored yet (first wins)
+        if key not in result:
+            result[key] = value
+    return result
 
 
 @dataclass(frozen=True)
@@ -149,8 +219,10 @@ def port_free(port: int) -> bool:
     return True
 
 
-def check_port(var: str, default: int, what: str, taken: set[int]) -> Result:
-    raw = os.environ.get(var, "").strip()
+def check_port(
+    var: str, default: int, what: str, taken: set[int], env_override: dict[str, str]
+) -> Result:
+    raw = _read_env_port(var, env_override)
     if raw and not (raw.isdigit() and 1 <= int(raw) <= 65535):
         return Result(False, f"{var}={raw!r} isn't a port number.", f"export {var}=<1-65535>")
     port = int(raw) if raw else default
@@ -170,8 +242,12 @@ def checks() -> list[Result]:
     results.append(check_tool("uv", "curl -LsSf https://astral.sh/uv/install.sh | sh"))
     make_fix = "xcode-select --install" if OS == "darwin" else "sudo apt install make"
     results.append(check_tool("make", make_fix))
+    # Parse .env from repository root
+    dotenv_path = Path(__file__).resolve().parents[1] / ".env"
+    env_override = _parse_dotenv(dotenv_path)
+
     taken: set[int] = set()
-    results += [check_port(var, default, what, taken) for var, default, what in PORTS]
+    results += [check_port(var, default, what, taken, env_override) for var, default, what in PORTS]
     return results
 
 
