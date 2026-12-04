@@ -299,3 +299,77 @@ def test_make_doctor_target_has_help() -> None:
     text = (ROOT / "Makefile").read_text()
     assert "\ndoctor:  ## " in text
     assert "scripts/doctor.py" in text
+
+
+def test_parse_dotenv_handles_comments_quotes_and_whitespace(
+    doctor: ModuleType, tmp_path: Path
+) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        """
+# Port configuration
+
+OTHOR_APP_PORT = 9001 # app port
+OTHOR_META_DB_PORT="5449"
+OTHOR_SALES_DW_PORT='5450'
+OTHOR_SMTP_PORT=1027
+""",
+        encoding="utf-8",
+    )
+
+    parsed = doctor._parse_dotenv(env_file)
+
+    assert parsed["OTHOR_APP_PORT"] == "9001"
+    assert parsed["OTHOR_META_DB_PORT"] == "5449"
+    assert parsed["OTHOR_SALES_DW_PORT"] == "5450"
+    assert parsed["OTHOR_SMTP_PORT"] == "1027"
+
+
+def test_parse_dotenv_missing_file_returns_empty_dict(doctor: ModuleType, tmp_path: Path) -> None:
+    assert doctor._parse_dotenv(tmp_path / "missing.env") == {}
+
+
+def test_process_environment_overrides_dotenv(
+    doctor: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OTHOR_APP_PORT", "9100")
+    assert doctor._read_env_port("OTHOR_APP_PORT", {"OTHOR_APP_PORT": "9001"}) == "9100"
+
+
+def test_dotenv_overrides_default_ports(
+    doctor: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    scripts_dir = tmp_path / "scripts"
+    scripts_dir.mkdir()
+    (tmp_path / ".env").write_text(
+        "OTHOR_APP_PORT=9001\nOTHOR_ERP_DB_PORT=3311\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(doctor, "__file__", str(scripts_dir / "doctor.py"))
+    checked: list[int] = []
+    monkeypatch.setattr(doctor, "port_free", lambda port: checked.append(port) or True)
+
+    doctor.checks()
+    assert checked == [9001, 8026, 1026, 5442, 5443, 3311]
+
+
+def test_process_environment_overrides_dotenv_in_checks(
+    doctor: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    scripts_dir = tmp_path / "scripts"
+    scripts_dir.mkdir()
+    (tmp_path / ".env").write_text("OTHOR_APP_PORT=9001\n", encoding="utf-8")
+
+    monkeypatch.setattr(doctor, "__file__", str(scripts_dir / "doctor.py"))
+    monkeypatch.setenv("OTHOR_APP_PORT", "9100")
+
+    checked: list[int] = []
+    monkeypatch.setattr(doctor, "port_free", lambda port: checked.append(port) or True)
+
+    doctor.checks()
+    assert checked[0] == 9100
